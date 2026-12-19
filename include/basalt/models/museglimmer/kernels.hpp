@@ -45,17 +45,21 @@ inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
 inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
 
 /// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
-/// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it).
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2 };
+/// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). F4: NVFP4,
+/// E2M1 codes with an E4M3 scale per 16 channels and unit global scale (basalt/kernels/kv_fp4.cuh), not rotated.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, F4 = 3 };
 /// --kv's word for the format.
-constexpr const char* kv_name(KvType t) { return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : "fp16"; }
+constexpr const char* kv_name(KvType t) { return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::F4 ? "nvfp4" : "fp16"; }
 /// Bytes of one code (I8, F8) or value (F16).
 constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
-/// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
-/// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes.
+constexpr int kKvF4Group = 16;   ///< F4: channels a scale
+/// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd] (F4: [n_kv][hd / 2], the
+/// even channel in a byte's low nibble), then for I8 the scales [n_kv][hd / kKvGroup] (fp16), for F4 [n_kv][hd /
+/// kKvF4Group] (E4M3), padded to 16 bytes.
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
     return t == KvType::I8 ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
+           : t == KvType::F4 ? ((int64_t) n_kv * (hd / 2) + (int64_t) n_kv * (hd / kKvF4Group) + 15) / 16 * 16
                            : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
 

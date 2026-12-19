@@ -7,6 +7,7 @@
 
 #include "attn_split.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -75,7 +76,9 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const SegKv& c = seg_kv(p.kv, r);
     const int eb = p.kv_type == KvType::F16 ? 2 : 1;
     const int64_t codes = (int64_t) p.sh.n_kv * kHeadDim * eb;
-    const int64_t len = p.kv_type == KvType::I8 ? (codes + (int64_t) p.sh.n_kv * (kHeadDim / kKvGroup) * 2 + 15) / 16 * 16 : codes;
+    const int64_t len = p.kv_type == KvType::I8   ? (codes + (int64_t) p.sh.n_kv * (kHeadDim / kKvGroup) * 2 + 15) / 16 * 16
+                        : p.kv_type == KvType::F4 ? codes / 2 + (int64_t) p.sh.n_kv * (kHeadDim / kKvF4Group)
+                                                  : codes;
     const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
     const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
     const int64_t n = (pos - lo) * 2 * L;
@@ -134,6 +137,20 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
         o[1] = __floats2half2_rn(x[2], x[3]);
+        return;
+    }
+    if (p.kv_type == KvType::F4) {   // the 16-channel group's E4M3 scale (lanes 4j..4j + 3), the E2M1 codes against it
+        float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint32_t sb = bk::kv4_group_scale(amax);
+        const float s = bk::kv4_e4m3_value(sb);
+        uint32_t w = 0;
+#pragma unroll
+        for (int i = 0; i < D; ++i) w |= bk::kv4_group_code(x[i], s) << (4 * i);
+        uint8_t* at = base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim / 2, 1);   // the cell: codes [n_kv][64], scales [n_kv][8]
+        reinterpret_cast<uint16_t*>(at + head * (kHeadDim / 2))[lane] = (uint16_t) w;
+        if ((lane & 3) == 0) at[sh.n_kv * (kHeadDim / 2) + head * (kHeadDim / kKvF4Group) + (lane >> 2)] = (uint8_t) sb;
         return;
     }
     uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;

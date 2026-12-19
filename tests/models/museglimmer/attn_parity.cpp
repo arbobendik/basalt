@@ -1,7 +1,7 @@
 // tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
 // queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
-// without a GPU. Cases follow PierpaoloPernici's community port.
+// without a GPU. Cases follow PierpaoloPernici's community port. Then the NVFP4 cache (--kv nvfp4), below.
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -34,9 +34,102 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
+constexpr int H = 32, KV = 2, HD = mg::kHeadDim;
+constexpr int64_t CS = mg::kv_cell_bytes(mg::KvType::F4, KV, HD);   // an NVFP4 cell: 144 bytes
+
+// ---- the NVFP4 cache against the release's recipe (the QAT spec of meta-models/Muse-Glimmer-1.5-30B-NVFP4, kv_cache): E2M1 codes in blocks of 16
+// channels of one head of one position, an E4M3 block scale, unit global scale, no rotation; keys after the weightless
+// norm, values as projected. Where the spec is silent, kv_fp4.cuh's choice: the scale is the block's largest |value| / 6
+// in fp32, clamped to [2^-9, 448] as the spec clamps the weights' block scales, rounded to the nearest E4M3 (ties to even,
+// the spec's rtne for weights and activations); each value is divided (fp32) by it, clamped to +-6 and rounded to the
+// nearest E2M1 (ties to even); a negative value that rounds to 0 keeps its sign (-0).
+double e4m3(int c) { return (c >> 3) ? std::ldexp(1 + (c & 7) / 8.0, (c >> 3) - 7) : std::ldexp(c & 7, -9); }
+constexpr double kE2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+double e2m1(int c) { return (c & 8 ? -1 : 1) * kE2m1[c & 7]; }
+int nearest(double a, int n, double (*val)(int)) {   // the nearest of n ascending values, ties to the even index
+    int b = 0;
+    for (int c = 1; c < n; ++c)
+        if (std::fabs(val(c) - a) < std::fabs(val(b) - a) || (std::fabs(val(c) - a) == std::fabs(val(b) - a) && !(c & 1))) b = c;
+    return b;
+}
+// Head h's HD values x into their codes and scales in `cell` as the reference writes them; x then the values held.
+void quantize(float* x, int h, uint8_t* cell) {
+    for (int g = 0; g < HD / 16; ++g) {
+        float amax = 0.f;
+        for (int i = 0; i < 16; ++i) amax = std::fmax(amax, std::fabs(x[g * 16 + i]));
+        const int sb = nearest(std::fmin(std::fmax(amax / 6.0f, 0.001953125f), 448.0f), 0x7f, e4m3);
+        cell[KV * HD / 2 + h * HD / 16 + g] = (uint8_t) sb;
+        for (int d = g * 16; d < g * 16 + 16; ++d) {
+            const float y = std::fmin(std::fmax(x[d] / (float) e4m3(sb), -6.0f), 6.0f);
+            const int c = nearest(std::fabs(y), 8, e2m1) | (std::signbit(y) ? 8 : 0);
+            uint8_t& b = cell[h * HD / 2 + d / 2];
+            b = (uint8_t) (d & 1 ? (b & 0x0f) | (c << 4) : (b & 0xf0) | c);
+            x[d] = (float) (e2m1(c) * e4m3(sb));
+        }
+    }
+}
+
+// attn_prep's write of rows at positions 1000, 1002, .. into a global layer's NVFP4 cells (0xAB bytes before): every
+// cell byte the reference's, the other cells untouched, a row written alone as in the call of every row. The keys are
+// small integers times 2^-e, so their squares' sum is exact in any order and the kernel's norm is the reference's.
+void write_case() {
+    constexpr int R = 24, CAP = 64;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> ex(-4.f, 3.6f);
+    std::uniform_int_distribution<int> m(-15, 15), e(0, 4);
+    std::vector<float> x((size_t) R * (H + 2 * KV) * HD);   // each row's q, k and v
+    for (int r = 0; r < R; ++r)
+        for (int j = 0; j < (H + 2 * KV) * HD; j += 16) {   // each block its own magnitude: the scale's floor, saturation
+            const float mk = std::ldexp(1.f, -e(rng)), mv = std::pow(10.f, ex(rng));
+            for (int i = j; i < j + 16; ++i) x[(size_t) r * (H + 2 * KV) * HD + i] = j < (H + KV) * HD ? (float) m(rng) * mk : nd(rng) * mv;
+        }
+    const float ties[16] = {6, .25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5, -.25f, -.75f, -1.25f, -1.75f, -2.5f, -3.5f, -5, -.1f};
+    for (int i = 0; i < 16; ++i)   // every tie at scale 1 (row 0, head 0); a zero block (row 1, head 1)
+        x[(size_t) (H + KV) * HD + i] = ties[i], x[(size_t) (2 * H + 4 * KV) * HD - 16 + i] = 0.f;
+    std::vector<int32_t> pos(R);
+    for (int r = 0; r < R; ++r) pos[r] = 1000 + 2 * r;
+    float *dx, *dqo;
+    int32_t* dpos;
+    void *dk, *dv;
+    ck(cudaMalloc(&dx, x.size() * 4)), ck(cudaMalloc(&dqo, (size_t) R * H * HD * 4)), ck(cudaMalloc(&dpos, R * 4));
+    ck(cudaMalloc(&dk, CAP * CS)), ck(cudaMalloc(&dv, CAP * CS));
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice)), ck(cudaMemcpy(dpos, pos.data(), R * 4, cudaMemcpyHostToDevice));
+    const auto write = [&](int r0, int n, std::vector<uint8_t>& k, std::vector<uint8_t>& v) {
+        ck(cudaMemset(dk, 0xAB, CAP * CS)), ck(cudaMemset(dv, 0xAB, CAP * CS));
+        mg::Prep p;
+        p.q = dx + (size_t) r0 * (H + 2 * KV) * HD, p.k = p.q + H * HD, p.v = p.k + KV * HD, p.ldq = p.ldk = p.ldv = (H + 2 * KV) * HD;
+        p.pos = dpos + r0, p.q_out = dqo, p.sh.n_head = H, p.sh.n_kv = KV, p.kv_type = mg::KvType::F4;
+        p.kv.c[0] = {dk, dv, CAP, CS, CS};
+        mg::attn_prep(p, n, nullptr);
+        k.resize(CAP * CS), v.resize(CAP * CS);
+        ck(cudaMemcpy(k.data(), dk, CAP * CS, cudaMemcpyDeviceToHost)), ck(cudaMemcpy(v.data(), dv, CAP * CS, cudaMemcpyDeviceToHost));
+    };
+    std::vector<uint8_t> gk, gv, k1, v1, want_k(CAP * CS, 0xAB), want_v(CAP * CS, 0xAB);
+    write(0, R, gk, gv);
+    for (int r = 0; r < R; ++r)
+        for (int h = 0; h < KV; ++h) {
+            float* k = &x[((size_t) r * (H + 2 * KV) + H + h) * HD];
+            float ss = 0.f;
+            for (int i = 0; i < HD; ++i) ss += k[i] * k[i];
+            const float inv = 1.0f / std::sqrt(ss / HD + 1e-5f);
+            for (int i = 0; i < HD; ++i) k[i] *= inv;
+            quantize(k, h, &want_k[(size_t) (pos[r] % CAP) * CS]), quantize(k + KV * HD, h, &want_v[(size_t) (pos[r] % CAP) * CS]);
+        }
+    check(gk == want_k && gv == want_v, "NVFP4 write: every cell byte the reference's, the other cells untouched");
+    bool alone = true;
+    for (int r = 0; r < R; ++r) {
+        write(r, 1, k1, v1);
+        const size_t at = (size_t) (pos[r] % CAP) * CS;
+        alone &= !std::memcmp(&k1[at], &gk[at], CS) && !std::memcmp(&v1[at], &gv[at], CS);
+    }
+    check(alone, "NVFP4 write: a row alone gives its cells' bytes in the call of every row");
+    cudaFree(dx), cudaFree(dqo), cudaFree(dpos), cudaFree(dk), cudaFree(dv);
+}
+
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
-    constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
+    constexpr int G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -121,6 +214,7 @@ int main() {
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    write_case();
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
