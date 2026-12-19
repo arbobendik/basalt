@@ -57,13 +57,19 @@ Rounding the attention's projections too moves the rows after the prompt three t
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
-channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3. Eight prompts as above, against A16:
+channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3; `nvfp4` keeps the 13 global layers as
+the release trains them (E2M1 codes with an E4M3 scale per 16 channels of one head, unit global scale, keys after their
+norm and unrotated, 144 bytes per position and layer) and the window layers' rings in fp16. Eight prompts as above, against
+A16:
 
 | `--kv` | mean KLD | top-1 |
 | --- | ---: | ---: |
 | fp16 | 0.0083 | 94.3% |
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
+
+Against fp16 KV, teacher-forced on 8 other prompts (a set of its own, not the table's; 4,808 rows): `int8` mean KLD
+0.005668 (top-1 98.40%), `fp8` 0.008678 (97.94%), `nvfp4` 0.013671 (96.92%).
 
 ## Quality suite
 

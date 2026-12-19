@@ -47,7 +47,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 ## Memory
 
-Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
+Weights 13.9 GiB on the main card; the token embedding's rows (0.7 GiB) stay in page-locked RAM, one row read per token.
+Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
 a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -55,6 +56,14 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `fp16` (default) | 13 KiB | 512 bytes |
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
+| `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes, an E4M3 scale per 16 channels, unrotated, as the release trains them; the window layers' rings stay fp16 |
+
+With `--kv nvfp4`, `--max-context 1048576 --max-running 2` and the drafter on, an RTX 5090 Laptop (24 GiB) at
+`--vram-reserve-mib 256` holds 1,712,758 positions in its 5.97 GiB KV pool, 1.89 times what `int8` cells fit in the same
+pool, and two ~1,034,000-token conversations at once while the drafter steps aside ([drafter](#drafter);
+[precision](../precision/museglimmer.md#kv-cache)). Against `--kv int8` the fp16 rings cost short conversations a little:
+1.5% at four 4K conversations at once (`--spec 0`) and 2.8% a drafted window at one. At long context `nvfp4` decodes faster:
+7.5% at one 256K conversation and 10% at four of 160K (`--spec 0`), and 20% a drafted window at one 256K conversation.
 
 ## Slots
 
@@ -76,6 +85,14 @@ A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token.
+
+When the KV pool cannot back a conversation's next positions, the drafter steps aside: its weights and scratch (2.0 GiB)
+leave the card and the pool takes their memory, logged as `drafter: yielded N bytes to the KV pool in T ms`. The windows
+then run without its drafts (prompt lookup still drafts), so decode runs at the undrafted rate: two ~1M conversations
+decoded 29.5 tok/s together with the drafter away, and 56.9 tok/s together once one of them was replaced by a 4K one and
+the drafter was back. Once the pool has that memory and 512 MiB more free again (a conversation trimmed, parked or dropped),
+it comes back from its page-locked copy at the same addresses, logged as `drafter: back on the card, N bytes from the KV
+pool in T ms` (37.9 ms measured; stepping aside took 0.3 ms). Greedy output is the same either way.
 
 ## Images and video
 
