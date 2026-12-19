@@ -62,6 +62,10 @@ constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
            : t == KvType::F4 ? ((int64_t) n_kv * (hd / 2) + (int64_t) n_kv * (hd / kKvF4Group) + 15) / 16 * 16
                            : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
+/// The window layers' rings under --kv nvfp4: fp16, as the release trains them (BF16); NVFP4 is the global layers' alone.
+constexpr KvType kNvfp4Rings = KvType::F16;
+/// A layer's cache format under --kv `kv` (`window`: a sliding-window layer).
+constexpr KvType layer_kv(KvType kv, bool window) { return kv == KvType::F4 && window ? kNvfp4Rings : kv; }
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
@@ -149,7 +153,7 @@ constexpr int kTreeLayers = 64;
 struct TreeCompact {
     SegKv c[kTreeLayers];
     int n = 0;
-    int64_t cell_bytes = 0;   ///< kv_cell_bytes
+    int64_t cell_bytes[kTreeLayers] = {};   ///< each cache's kv_cell_bytes
     int64_t w0 = 0;
     int32_t path[64];
     int len = 0;

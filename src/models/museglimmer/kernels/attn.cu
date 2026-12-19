@@ -14,6 +14,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -238,8 +239,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
     uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : t.cell_bytes;
-    const int n4 = (int) (t.cell_bytes / 4);
+    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : t.cell_bytes[blockIdx.x];
+    const int n4 = (int) (t.cell_bytes[blockIdx.x] / 4);
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
         const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
@@ -282,7 +283,7 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 
 void tree_compact(const TreeCompact& t, void* stream) {
     if (t.len <= 1 || t.n <= 0) return;
-    if (t.n > kTreeLayers || t.cell_bytes % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.n > kTreeLayers || std::any_of(t.cell_bytes, t.cell_bytes + t.n, [](int64_t b) { return b % 4; })) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
 }

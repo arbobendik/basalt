@@ -1,5 +1,5 @@
 // tests/models/museglimmer/kv_state_test.cpp - a session's KV through a conversation checkpoint after the prompt has
-// wrapped the window layers' rings, at --kv int8 and fp16: the drafter still offers its block on the wrapped cache, the
+// wrapped the window layers' rings, at --kv int8, fp16 and nvfp4: the drafter still offers its block on the wrapped cache, the
 // saved state is running_bytes() long, restored it saves to the same bytes and decodes the same greedy tokens; filled to
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
 // still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     o.model = pack;
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    for (const char* kv : {"int8", "fp16"}) run(pack, kv, drafter);
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
