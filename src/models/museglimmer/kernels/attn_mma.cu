@@ -10,6 +10,7 @@
 #include "attn_split.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2, e2m1x2_f16x2, nv4_scale_pair: the NVFP4 tiles and fragments
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -90,6 +91,9 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], 
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 4 : 0));
@@ -187,17 +191,28 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
-    // E4M3, int8: the codes (and scales) of a tile's key and value rows as stored
+    // E4M3, int8, NVFP4: the codes (and scales) of a tile's key and value rows as stored (NVFP4: a row's 64 code bytes,
+    // then its 8 scale bytes, in the row's place)
+    constexpr bool kF4 = KF == (int) KvType::F4;
     const auto stage_raw = [&](int tile, int buf) {
-        constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
+        constexpr int per_row = kF4 ? HD / 32 : HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
         uint8_t* raw = sm + R::kOff + buf * R::kStage;
         for (int i = tid; i < n; i += C::kThreads) {
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
             const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                 kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, HD, 1) + 16 * c;
+                                 kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, kF4 ? HD / 2 : HD, 1) + 16 * c;
             cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
+        }
+        if constexpr (kF4) {   // each row's 8 scale bytes of head h
+            for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
+                const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, 0, HD / 2, 1) + sh.n_kv * HD / 2 + h * 8;
+                cp8(raw + i * R::kRow + HD / 2, src, ok);
+            }
         }
         if constexpr (KF == (int) KvType::I8) {   // each row's ng scales of head h: 4 bytes a row (ng = 2)
             static_assert(HD / kKvGroup == 2, "a row's scales in one 4-byte copy");
@@ -218,6 +233,19 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         __half* kt = reinterpret_cast<__half*>(sm + to * C::kTile);
         for (int i = tid; i < n; i += C::kThreads) {
             const int r = i / per_row, c = i - r * per_row;   // r: key rows then value rows
+            if constexpr (kF4) {   // 8 codes from 4 bytes times their group's scale, exact
+                const uint8_t* row = raw + r * HD;
+                const __half2 sc = bk::nv4_scale_pair(row[HD / 2 + c / 2] * 0x101u);
+                uint32_t q[4];
+                bk::e2m1x8_f16x2(*reinterpret_cast<const uint32_t*>(row + 4 * c), q);
+#pragma unroll
+                for (uint32_t& w : q) {
+                    const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&w), sc);
+                    w = *reinterpret_cast<const uint32_t*>(&v);
+                }
+                *reinterpret_cast<uint4*>(kt + r * C::kLd + 8 * c) = make_uint4(q[0], q[1], q[2], q[3]);
+                continue;
+            }
             const uint2 w2 = *reinterpret_cast<const uint2*>(raw + r * HD + 8 * c);
             const unsigned w[2] = {w2.x, w2.y};
             __half2 o2[4];
@@ -239,6 +267,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // R::kFrag: raw row r's (keys, then values) codes at byte d and d + 1 as two fp16 values, as convert makes them; a
     // value row pair (r, r + 1) at byte d likewise
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
+        if constexpr (kF4) {   // the codes' nibbles times their groups' scales, exact in fp16
+            const uint8_t *a0 = raw + r0 * R::kRow, *a1 = raw + r1 * R::kRow;
+            const uint32_t q = bk::e2m1x2_f16x2(((a0[d0 / 2] >> (4 * (d0 & 1))) & 15u) | (((a1[d1 / 2] >> (4 * (d1 & 1))) & 15u) << 4));
+            const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&q), bk::nv4_scale_pair(a0[HD / 2 + d0 / 16] | (a1[HD / 2 + d1 / 16] << 8)));
+            return *reinterpret_cast<const unsigned*>(&v);
+        }
         const unsigned u0 = raw[r0 * R::kRow + d0], u1 = raw[r1 * R::kRow + d1];
         if constexpr (KF == (int) KvType::F8) {
             const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u0 | (u1 << 8)), __NV_E4M3));
@@ -397,6 +431,7 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
 template <int RG>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
+    else if (a.kv_type == KvType::F4) launch_kf<RG, (int) KvType::F4>(a, rows, grid, st);
     else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
     else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
 }

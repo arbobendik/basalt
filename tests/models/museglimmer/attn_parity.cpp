@@ -2,7 +2,7 @@
 // queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
 // without a GPU. Cases follow PierpaoloPernici's community port. Then the NVFP4 cache (--kv nvfp4): its write, below,
-// and a global layer's prompt attention over it.
+// and a global layer's prompt and decode attention over it.
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -174,8 +174,32 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaMemcpy(again.data(), dout, again.size() * 4, cudaMemcpyDeviceToHost));
+    // F4: the decode attention of the last 16 rows as one window (bf16 out), and each row alone: the same bits
+    constexpr int D = 16;
+    std::vector<uint16_t> dec(kv == mg::KvType::F4 ? (size_t) D * H * HD : 0), one((size_t) H * HD);
+    bool alone = true;
+    if (!dec.empty()) {
+        std::vector<int32_t> pos(D);
+        for (int r = 0; r < D; ++r) pos[r] = (int32_t) (pos0 + rows - D + r);
+        int32_t* dpos;
+        float* scr;
+        void* act;
+        ck(cudaMalloc(&dpos, D * 4)), ck(cudaMalloc(&scr, mg::attn_scratch_floats(D, H, HD) * 4)), ck(cudaMalloc(&act, dec.size() * 2));
+        ck(cudaMemcpy(dpos, pos.data(), D * 4, cudaMemcpyHostToDevice));
+        mg::Attn d;
+        d.ld_gate = (int64_t) H * HD, d.sh = a.sh, d.kv_type = kv, d.kv.c[0] = a.kv, d.max_keys = keys, d.scratch = scr, d.act = act;
+        d.kv.c[0].cs = d.kv.c[0].vcs = CS;
+        const auto decode = [&](int r, int n, uint16_t* to) {
+            d.q = dq + (size_t) (rows - D + r) * H * HD, d.gate = dg + (size_t) (rows - D + r) * H * HD, d.pos = dpos + r;
+            mg::attn_decode(d, n, nullptr);
+            ck(cudaMemcpy(to, act, (size_t) n * H * HD * 2, cudaMemcpyDeviceToHost));
+        };
+        decode(0, D, dec.data());
+        for (int r = 0; r < D; ++r) decode(r, 1, one.data()), alone &= !std::memcmp(one.data(), &dec[(size_t) r * H * HD], one.size() * 2);
+        cudaFree(dpos), cudaFree(scr), cudaFree(act);
+    }
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
-    double max_err = 0, sum_sq = 0, ref_sq = 0;
+    double max_err = 0, sum_sq = 0, ref_sq = 0, dec_sq = 0, dref_sq = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
         const int64_t p = pos0 + r, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
@@ -200,6 +224,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
                 const double e = std::fabs(o - out[at]);
                 max_err = std::max(max_err, e);
                 sum_sq += e * e, ref_sq += o * o;
+                if (r >= rows - D && !dec.empty()) {   // the reference's rows among the decoded
+                    const uint32_t b = (uint32_t) dec[at - (size_t) (rows - D) * H * HD] << 16;
+                    float y;
+                    std::memcpy(&y, &b, 4);
+                    dec_sq += (y - o) * (y - o), dref_sq += o * o;
+                }
             }
         }
         if (r == rows - 1) break;
@@ -209,6 +239,10 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    if (!dec.empty()) {
+        std::printf("%s, decode of the last %d rows: relative rms %.3g\n", name, D, std::sqrt(dec_sq / dref_sq));
+        check(std::sqrt(dec_sq / dref_sq) < 5e-3 && alone, "decode: the reference's rows; each row alone gives its bits in the window");
+    }
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
