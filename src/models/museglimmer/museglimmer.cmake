@@ -1,7 +1,9 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
-target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# the arch-specific target: the NVFP4 cache's codes convert with cvt.rn.f16x2.e2m1x2 (kernels/cuda/fp4_cvt.cuh)
+set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp

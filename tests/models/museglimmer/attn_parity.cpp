@@ -1,7 +1,8 @@
 // tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
 // queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
-// without a GPU. Cases follow PierpaoloPernici's community port. Then the NVFP4 cache (--kv nvfp4), below.
+// without a GPU. Cases follow PierpaoloPernici's community port. Then the NVFP4 cache (--kv nvfp4): its write, below,
+// and a global layer's prompt attention over it.
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -127,8 +128,9 @@ void write_case() {
     cudaFree(dx), cudaFree(dqo), cudaFree(dpos), cudaFree(dk), cudaFree(dv);
 }
 
-// One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
-void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
+// One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells
+// (`kv` F4: the reference's NVFP4 cells, the reference over the values they hold).
+void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std, mg::KvType kv = mg::KvType::F16) {
     constexpr int G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -138,6 +140,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     for (float& x : gate) x = nd(rng);
     for (float& x : kf) x = nd(rng);
     for (float& x : vf) x = nd(rng);
+    std::vector<uint8_t> f4(kv == mg::KvType::F4 ? (size_t) cap * 2 * CS : 0);   // the keys' cells, then the values'
+    for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys && !f4.empty(); ++p)
+        for (int h = 0; h < KV; ++h) {
+            quantize(&kf[(size_t) (p * KV + h) * HD], h, &f4[(size_t) (p % cap) * CS]);
+            quantize(&vf[(size_t) (p * KV + h) * HD], h, &f4[(size_t) (cap + p % cap) * CS]);
+        }
     std::vector<__half> kc((size_t) cap * KV * HD), vc(kc.size());
     for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p)
         for (int i = 0; i < KV * HD; ++i) {
@@ -149,16 +157,17 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     ck(cudaMalloc(&dq, q.size() * 4));
     ck(cudaMalloc(&dg, gate.size() * 4));
     ck(cudaMalloc(&dout, q.size() * 4));
-    ck(cudaMalloc(&dk, kc.size() * 2));
-    ck(cudaMalloc(&dv, vc.size() * 2));
+    const size_t cb = f4.empty() ? kc.size() * 2 : (size_t) cap * CS;
+    ck(cudaMalloc(&dk, cb));
+    ck(cudaMalloc(&dv, cb));
     ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dk, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dv, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dk, f4.empty() ? (const void*) kc.data() : f4.data(), cb, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dv, f4.empty() ? (const void*) vc.data() : f4.data() + cb, cb, cudaMemcpyHostToDevice));
     mg::AttnPrompt a;
     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
-    a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
+    a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv_type = kv;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     std::vector<float> out(q.size()), again(q.size());
@@ -215,6 +224,7 @@ int main() {
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     write_case();
+    run("global over NVFP4 cells, rows 2048..2347", 0, 2048 + 300, 2048, 300, 0.25, mg::KvType::F4);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
