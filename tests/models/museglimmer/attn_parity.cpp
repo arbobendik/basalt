@@ -179,23 +179,30 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     std::vector<uint16_t> dec(kv == mg::KvType::F4 ? (size_t) D * H * HD : 0), one((size_t) H * HD);
     bool alone = true;
     if (!dec.empty()) {
-        std::vector<int32_t> pos(D);
-        for (int r = 0; r < D; ++r) pos[r] = (int32_t) (pos0 + rows - D + r);
+        std::vector<int32_t> pos(2 * D);   // the D rows before the window's, then the window's
+        for (int r = 0; r < 2 * D; ++r) pos[r] = (int32_t) (pos0 + rows - 2 * D + r);
         int32_t* dpos;
         float* scr;
         void* act;
-        ck(cudaMalloc(&dpos, D * 4)), ck(cudaMalloc(&scr, mg::attn_scratch_floats(D, H, HD) * 4)), ck(cudaMalloc(&act, dec.size() * 2));
-        ck(cudaMemcpy(dpos, pos.data(), D * 4, cudaMemcpyHostToDevice));
+        ck(cudaMalloc(&dpos, 2 * D * 4)), ck(cudaMalloc(&scr, mg::attn_scratch_floats(2 * D, H, HD) * 4)), ck(cudaMalloc(&act, dec.size() * 4));
+        ck(cudaMemcpy(dpos, pos.data(), 2 * D * 4, cudaMemcpyHostToDevice));
         mg::Attn d;
         d.ld_gate = (int64_t) H * HD, d.sh = a.sh, d.kv_type = kv, d.kv.c[0] = a.kv, d.max_keys = keys, d.scratch = scr, d.act = act;
         d.kv.c[0].cs = d.kv.c[0].vcs = CS;
-        const auto decode = [&](int r, int n, uint16_t* to) {
-            d.q = dq + (size_t) (rows - D + r) * H * HD, d.gate = dg + (size_t) (rows - D + r) * H * HD, d.pos = dpos + r;
+        const auto decode = [&](int r, int n, uint16_t* to) {   // r: from the window's first row (-D: the rows before it)
+            d.q = dq + (size_t) (rows - D + r) * H * HD, d.gate = dg + (size_t) (rows - D + r) * H * HD, d.pos = dpos + D + r;
             mg::attn_decode(d, n, nullptr);
             ck(cudaMemcpy(to, act, (size_t) n * H * HD * 2, cudaMemcpyDeviceToHost));
         };
         decode(0, D, dec.data());
         for (int r = 0; r < D; ++r) decode(r, 1, one.data()), alone &= !std::memcmp(one.data(), &dec[(size_t) r * H * HD], one.size() * 2);
+        // a batch of two windows in two segments (the same cells): each row's bits alone
+        std::vector<uint16_t> two(2 * dec.size());
+        d.kv.c[1] = d.kv.c[0], d.kv.at.n = 2, d.kv.at.row0[0] = 0, d.kv.at.row0[1] = D, d.kv.at.row0[2] = 2 * D;
+        decode(-D, 2 * D, two.data());
+        d.kv.at.n = 0;
+        alone &= !std::memcmp(&two[dec.size()], dec.data(), dec.size() * 2);
+        for (int r = 0; r < D; ++r) decode(r - D, 1, one.data()), alone &= !std::memcmp(one.data(), &two[(size_t) r * H * HD], one.size() * 2);
         cudaFree(dpos), cudaFree(scr), cudaFree(act);
     }
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
@@ -241,7 +248,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
           "the same bits on a second call");
     if (!dec.empty()) {
         std::printf("%s, decode of the last %d rows: relative rms %.3g\n", name, D, std::sqrt(dec_sq / dref_sq));
-        check(std::sqrt(dec_sq / dref_sq) < 5e-3 && alone, "decode: the reference's rows; each row alone gives its bits in the window");
+        check(std::sqrt(dec_sq / dref_sq) < 5e-3 && alone, "decode: the reference's rows; each row alone gives its bits in the window and in a batch's");
     }
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
