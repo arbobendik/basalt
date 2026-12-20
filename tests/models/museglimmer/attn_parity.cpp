@@ -203,6 +203,13 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         d.kv.at.n = 0;
         alone &= !std::memcmp(&two[dec.size()], dec.data(), dec.size() * 2);
         for (int r = 0; r < D; ++r) decode(r - D, 1, one.data()), alone &= !std::memcmp(one.data(), &two[(size_t) r * H * HD], one.size() * 2);
+        // and of an 11-row window, then the 16-row one (its segment off a multiple of 4 rows): the same bits
+        std::vector<uint16_t> odd((size_t) (11 + D) * H * HD);
+        d.kv.at.n = 2, d.kv.at.row0[0] = 0, d.kv.at.row0[1] = 11, d.kv.at.row0[2] = 11 + D;
+        decode(-11, 11 + D, odd.data());
+        d.kv.at.n = 0;
+        alone &= !std::memcmp(odd.data(), &two[(size_t) (D - 11) * H * HD], (size_t) 11 * H * HD * 2) &&
+                 !std::memcmp(&odd[(size_t) 11 * H * HD], dec.data(), dec.size() * 2);
         // a tree window (two branches from the window's first row): each row's bits as it gives them alone
         const int32_t w0 = pos[D];
         std::vector<int32_t> tab((size_t) D * mg::kTreeSlots), tpos(D);
