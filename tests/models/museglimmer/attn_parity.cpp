@@ -203,6 +203,28 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         d.kv.at.n = 0;
         alone &= !std::memcmp(&two[dec.size()], dec.data(), dec.size() * 2);
         for (int r = 0; r < D; ++r) decode(r - D, 1, one.data()), alone &= !std::memcmp(one.data(), &two[(size_t) r * H * HD], one.size() * 2);
+        // a tree window (two branches from the window's first row): each row's bits as it gives them alone
+        const int32_t w0 = pos[D];
+        std::vector<int32_t> tab((size_t) D * mg::kTreeSlots), tpos(D);
+        for (int r = 0; r < D; ++r) {
+            const int depth = r < D / 2 ? r : r - D / 2 + 1;
+            tpos[r] = w0 + depth;
+            tab[(size_t) r * mg::kTreeSlots] = w0;
+            for (int j = 0; j < mg::kTreeSlots - 1; ++j)
+                tab[(size_t) r * mg::kTreeSlots + 1 + j] = w0 + (j > depth ? r : r < D / 2 || j == 0 ? j : D / 2 - 1 + j);
+        }
+        int32_t* dtab;
+        ck(cudaMalloc(&dtab, tab.size() * 4));
+        ck(cudaMemcpy(dtab, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dpos + D, tpos.data(), D * 4, cudaMemcpyHostToDevice));
+        d.tree = dtab;
+        decode(0, D, two.data());
+        for (int r = 0; r < D; ++r) {
+            d.tree = dtab + (size_t) r * mg::kTreeSlots;
+            decode(r, 1, one.data()), alone &= !std::memcmp(one.data(), &two[(size_t) r * H * HD], one.size() * 2);
+        }
+        d.tree = nullptr;
+        cudaFree(dtab);
         cudaFree(dpos), cudaFree(scr), cudaFree(act);
     }
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
@@ -248,7 +270,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
           "the same bits on a second call");
     if (!dec.empty()) {
         std::printf("%s, decode of the last %d rows: relative rms %.3g\n", name, D, std::sqrt(dec_sq / dref_sq));
-        check(std::sqrt(dec_sq / dref_sq) < 5e-3 && alone, "decode: the reference's rows; each row alone gives its bits in the window and in a batch's");
+        check(std::sqrt(dec_sq / dref_sq) < 5e-3 && alone, "decode: the reference's rows; each row alone gives its bits in the window, a batch's and a tree's");
     }
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
