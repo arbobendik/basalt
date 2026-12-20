@@ -35,17 +35,18 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g) {
+void PromptPath::layout(Carve& c, const Geometry& g, Carve* dc) {
+    Carve& d = dc ? *dc : c;
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
+    wb_ = d.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
-    if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    if (g.draft.layers > 0) dacc_ = d.take<float>(C * E), dact_ = d.take<uint16_t>(C * E), cpos_ = d.take<int32_t>(C * 3);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g) {
@@ -53,6 +54,13 @@ uint64_t PromptPath::bytes(const Geometry& g) {
     Carve c;
     p.layout(c, g);
     return c.at;
+}
+
+uint64_t PromptPath::draft_bytes(const Geometry& g) {
+    PromptPath p;
+    Carve c, d;
+    p.layout(c, g, &d);
+    return d.at;
 }
 
 PromptPath::~PromptPath() {
@@ -122,16 +130,17 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
-    Carve c;
-    layout(c, m_->geo());
+    Carve c, d;
+    uint8_t* dr = m_->draft_region(2);   // the drafter's buffers in its range, when it has one
+    layout(c, m_->geo(), dr ? &d : nullptr);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
         err = "out of memory for the prompt path's buffers";
         return false;
     }
-    c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo());
+    c = Carve{static_cast<uint8_t*>(base_)}, d = Carve{dr};
+    layout(c, m_->geo(), dr ? &d : nullptr);
     cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
