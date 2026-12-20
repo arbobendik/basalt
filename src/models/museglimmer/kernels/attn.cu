@@ -186,8 +186,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
 
 // grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
-// once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
-// the max is exact in any order, the sums run in chunk order as a loop over the chunks would.
+// once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read after the wait; the max is
+// exact in any order, the sums run in chunk order.
 __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) {
     bk::pdl_launch_dependents();   // the product after it stages its weights while the attention ends
     bk::pdl_wait();
@@ -202,16 +202,15 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
     const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
-    float pv[kMaxChunks];
+    float pv[kFewChunks];   // the first kFewChunks chunks' values read at once, the rest in the sum
 #pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
-    float m = -INFINITY;
-    if (d < kMaxChunks && d < sp.chunks) {
-        const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
-        m = v.x;
-        ls[d] = v.y;
+    for (int c = 0; c < kFewChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
+    float M = -INFINITY;
+    for (int c = d; c < sp.chunks; c += hd) {
+        const float2 v = *reinterpret_cast<const float2*>(ml + 2 * c);
+        M = fmaxf(M, v.x);
+        wt[c] = v.x, ls[c] = v.y;
     }
-    float M = m;
 #pragma unroll
     for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
     if (lane == 0) wmax[d >> 5] = M;
@@ -219,7 +218,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     M = wmax[0];
 #pragma unroll
     for (int w = 1; w < kHeadDim / 32; ++w) M = fmaxf(M, wmax[w]);
-    if (d < kMaxChunks && d < sp.chunks) wt[d] = expf(m - M);
+    for (int c = d; c < sp.chunks; c += hd) wt[c] = expf(wt[c] - M);
     __syncthreads();
     if (d == 0) {
         float L = 0.f;
@@ -229,8 +228,9 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     __syncthreads();
     float A = 0.f;
 #pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c)
+    for (int c = 0; c < kFewChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
+    for (int c = kFewChunks; c < sp.chunks; ++c) A += part[(size_t) c * hd + d] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
     static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
 }

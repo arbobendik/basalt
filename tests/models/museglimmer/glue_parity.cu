@@ -72,10 +72,11 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
-// the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
+// the merge as thread 0 walking the chunks (a row of at most 65,536 keys: up to 64 chunks, chunk_len as attn_split.cuh);
+// `stride` the scratch's chunks a row and head (attn_split.cuh kMaxChunks)
 constexpr int kChunks = 64;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
-                          uint16_t* act) {
+                          int stride, uint16_t* act) {
     __shared__ float wt[kChunks];
     __shared__ float inv_l;
     constexpr int hd = mg::kHeadDim;
@@ -87,8 +88,8 @@ __global__ void ref_merge(const float* scratch, const int32_t* pos, const float*
     const int chunks = (int) ((n + len - 1) / len);
     // a chunk's output at [row][head][chunk][hd], its (max, sum) after every row's ([row][head][chunk][2])
     const int rows = (int) gridDim.x / n_head;
-    const float* part = scratch + ((size_t) r * n_head + head) * kChunks * hd;
-    const float* ml = scratch + (size_t) rows * n_head * kChunks * hd + ((size_t) r * n_head + head) * kChunks * 2;
+    const float* part = scratch + ((size_t) r * n_head + head) * stride * hd;
+    const float* ml = scratch + (size_t) rows * n_head * stride * hd + ((size_t) r * n_head + head) * stride * 2;
     if (threadIdx.x == 0) {
         float M = -INFINITY;
         for (int c = 0; c < chunks; ++c) M = fmaxf(M, ml[2 * c]);
@@ -221,7 +222,8 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     a.max_keys = window > 0 ? window : cap;
     a.scratch = scr, a.act = ab;
     mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
+    const int stride = (int) (mg::attn_scratch_floats(1, 1, hd) / (hd + 2));
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, stride, aa);
     char what[64];
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);

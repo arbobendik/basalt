@@ -12,8 +12,10 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
+constexpr int kMaxChunks = 128;    // chunks a row's keys split into at most
+constexpr int kFewChunks = 64;     // chunks a row of at most kFewChunks * kLongChunk keys splits into at most
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
+constexpr int64_t kLongChunk = 1024;   // keys a chunk of a longer row holds at least: more chunks, more blocks a row
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
 __host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
@@ -25,13 +27,17 @@ struct Split {
     int chunks;
 };
 __host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
+    if (n <= kFewChunks * kLongChunk) {
+        const int64_t len = (n + kFewChunks - 1) / kFewChunks;
+        return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+    }
     const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
-    return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+    return len < kLongChunk ? kLongChunk : (len + 31) / 32 * 32;
 }
 // The most chunks any row of at most n keys splits into (a launch's grid; chunk_len is not monotonic in n).
 inline int64_t chunk_bound(int64_t n) {
-    const int64_t b = (n + kMinChunk - 1) / kMinChunk;
-    return b < kMaxChunks ? b : kMaxChunks;
+    const int64_t b = (n + kMinChunk - 1) / kMinChunk, l = (n + kLongChunk - 1) / kLongChunk;
+    return n <= kFewChunks * kLongChunk ? (b < kFewChunks ? b : kFewChunks) : l < kMaxChunks ? l : kMaxChunks;
 }
 __device__ __forceinline__ Split split_of(int pos, int window) {
     Split s;

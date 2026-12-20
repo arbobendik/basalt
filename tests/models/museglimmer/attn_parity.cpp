@@ -275,9 +275,106 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
+// Rows past kFewChunks * kLongChunk keys (more chunks a row) over random NVFP4 cells, the 13 global layers' cells of a
+// position side by side as the engine keeps them: a window's rows give each row's bits alone; with `bench`, the time of
+// one layer's attention of 1 row and of a 16-row window.
+void long_case(int64_t keys, bool bench) {
+    constexpr int D = 16;
+    constexpr int64_t kStride = 13 * 2 * CS;
+    std::mt19937 rng(77);
+    std::vector<uint8_t> cells((size_t) keys * kStride);
+    for (size_t i = 0; i < cells.size(); ++i) cells[i] = (uint8_t) (i % CS >= HD / 2 * KV ? 0x28 + rng() % 0x20 : rng());
+    std::vector<float> q((size_t) D * H * HD), gate(q.size());
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (float& x : q) x = nd(rng) * 0.03f;   // scores of about unit spread: every chunk weighs in
+    for (float& x : gate) x = nd(rng);
+    std::vector<int32_t> pos(D);
+    for (int r = 0; r < D; ++r) pos[r] = (int32_t) (keys - D + r);
+    uint8_t* dc;
+    float *dq, *dg, *scr;
+    int32_t* dpos;
+    void* act;
+    ck(cudaMalloc(&dc, cells.size())), ck(cudaMalloc(&dq, q.size() * 4)), ck(cudaMalloc(&dg, q.size() * 4)), ck(cudaMalloc(&dpos, D * 4));
+    ck(cudaMalloc(&scr, mg::attn_scratch_floats(D, H, HD) * 4)), ck(cudaMalloc(&act, q.size() * 2));
+    ck(cudaMemcpy(dc, cells.data(), cells.size(), cudaMemcpyHostToDevice)), ck(cudaMemcpy(dpos, pos.data(), D * 4, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice)), ck(cudaMemcpy(dg, gate.data(), q.size() * 4, cudaMemcpyHostToDevice));
+    mg::Attn d;
+    d.ld_gate = (int64_t) H * HD, d.sh.n_head = H, d.sh.n_kv = KV, d.kv_type = mg::KvType::F4, d.max_keys = keys, d.scratch = scr;
+    d.kv.c[0] = {dc, dc + CS, keys, kStride, kStride};
+    std::vector<uint16_t> win(q.size()), one((size_t) H * HD);
+    const auto decode = [&](int r, int n) {
+        d.q = dq + (size_t) r * H * HD, d.gate = dg + (size_t) r * H * HD, d.pos = dpos + r, d.act = (uint16_t*) act + (size_t) r * H * HD;
+        mg::attn_decode(d, n, nullptr);
+    };
+    decode(0, D);
+    ck(cudaMemcpy(win.data(), act, win.size() * 2, cudaMemcpyDeviceToHost));
+    bool alone = true;
+    for (int r = 0; r < D; ++r) {
+        decode(r, 1);
+        ck(cudaMemcpy(one.data(), (uint16_t*) act + (size_t) r * H * HD, one.size() * 2, cudaMemcpyDeviceToHost));
+        alone &= !std::memcmp(one.data(), &win[(size_t) r * H * HD], one.size() * 2);
+    }
+    check(alone, "decode past 64K keys: each row alone gives its bits in the window");
+    if (!bench) {   // the window's first and last rows against the double reference over the values the cells hold
+        std::vector<float> kv((size_t) 2 * KV * keys * HD);   // [k, v][head][position][dim]
+        for (int t = 0; t < 2; ++t)
+            for (int h = 0; h < KV; ++h)
+                for (int64_t p = 0; p < keys; ++p) {
+                    const uint8_t* c = &cells[(size_t) p * kStride + t * CS];
+                    for (int i = 0; i < HD; ++i)
+                        kv[(((size_t) t * KV + h) * keys + p) * HD + i] =
+                            (float) (e2m1(c[h * HD / 2 + i / 2] >> (4 * (i & 1)) & 15) * e4m3(c[KV * HD / 2 + h * HD / 16 + i / 16]));
+                }
+        double max_err = 0, sum_sq = 0, ref_sq = 0;
+        std::vector<double> sc;
+        for (const int r : {0, D - 1})
+            for (int h = 0; h < H; ++h) {
+                const float* qr = &q[((size_t) r * H + h) * HD];
+                const float *kh = &kv[(size_t) (h / (H / KV)) * keys * HD], *vh = kh + (size_t) KV * keys * HD;
+                const int64_t n = pos[r] + 1;
+                sc.assign((size_t) n, 0.0);
+                double mx = -1e300, l = 0;
+                for (int64_t j = 0; j < n; ++j) {
+                    double dot = 0;
+                    for (int i = 0; i < HD; ++i) dot += (double) qr[i] * kh[(size_t) j * HD + i];
+                    mx = std::max(mx, sc[(size_t) j] = dot);
+                }
+                for (double& x : sc) l += (x = std::exp(x - mx));
+                for (int i = 0; i < HD; ++i) {
+                    double o = 0;
+                    for (int64_t j = 0; j < n; ++j) o += sc[(size_t) j] * vh[(size_t) j * HD + i];
+                    const size_t at = ((size_t) r * H + h) * HD + i;
+                    o = o / l / (1.0 + std::exp(-(double) gate[at]));
+                    const uint32_t b = (uint32_t) win[at] << 16;
+                    float y;
+                    std::memcpy(&y, &b, 4);
+                    max_err = std::max(max_err, std::fabs(y - o)), sum_sq += (y - o) * (y - o), ref_sq += o * o;
+                }
+            }
+        const double rel = std::sqrt(sum_sq / ref_sq);
+        std::printf("decode past 64K keys (%lld keys, rows %d and %d): max abs error %.3g, relative rms %.3g\n", (long long) keys,
+                    pos[0], pos[D - 1], max_err, rel);
+        check(rel < 5e-3 && max_err < 2e-2, "decode past 64K keys: the reference's rows");
+    }
+    for (int n = 1; bench && n <= D; n += D - 1) {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0), cudaEventCreate(&e1);
+        decode(0, n);
+        cudaEventRecord(e0);
+        for (int i = 0; i < 20; ++i) decode(0, n);
+        cudaEventRecord(e1);
+        float ms = 0.f;
+        ck(cudaEventSynchronize(e1)), cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("bench attn_decode NVFP4, %lld keys, %d rows: %.1f us a layer, %.0f GB/s of its K and V\n", (long long) keys, n,
+                    ms * 50.f, (double) keys * 2 * CS / (ms * 50.0) / 1e3);
+        cudaEventDestroy(e0), cudaEventDestroy(e1);
+    }
+    cudaFree(dc), cudaFree(dq), cudaFree(dg), cudaFree(dpos), cudaFree(scr), cudaFree(act);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");
@@ -288,6 +385,8 @@ int main() {
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     write_case();
     run("global over NVFP4 cells, rows 2048..2347", 0, 2048 + 300, 2048, 300, 0.25, mg::KvType::F4);
+    const bool bench = argc > 1 && !std::strcmp(argv[1], "--bench");
+    long_case(bench ? 262144 : 70000, bench);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
